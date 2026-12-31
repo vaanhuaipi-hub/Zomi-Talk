@@ -275,4 +275,306 @@ app.get('/', (_req, res) => {
       font-size: 1.05rem;
       line-height: 1.4;
       font-style: italic;
-      color:
+      color: #d4d4d8;
+      margin-bottom: 6px;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .english-text {
+      font-size: 1.4rem;
+      line-height: 1.45;
+      font-weight: 700;
+      color: #ffffff;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .error-banner {
+      display: none;
+      background: #450a0a;
+      border: 1px solid #ef4444;
+      color: #fecaca;
+      border-radius: 12px;
+      padding: 10px 14px;
+      font-size: 0.92rem;
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <img class="brand-logo" src="/logo.png" alt="Zomi Talk logo" />
+        <div>
+          <div class="brand-title">
+            <span id="dot" class="dot"></span>
+            <span>Zomi Talk</span>
+          </div>
+          <div id="status" class="status">Ready · Smart pause detection · Tedim → English</div>
+        </div>
+      </div>
+      <div class="controls">
+        <button id="startBtn" type="button">Start</button>
+        <button id="stopBtn" type="button" disabled>Stop</button>
+        <button id="copyBtn" type="button">Copy Transcript</button>
+        <button id="clearBtn" type="button">Clear</button>
+      </div>
+    </header>
+
+    <div id="errorBanner" class="error-banner"></div>
+
+    <main class="transcript-frame">
+      <div id="captions" class="transcript-inner">
+        <div class="empty">
+          Tap <strong>Start</strong> and allow microphone access. Zomi Talk listens for speech and translates automatically whenever there is a pause (or every 10s max).
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <script>
+    const MAX_CLIP_MS = ${MAX_CLIP_MS};
+    const PAUSE_SILENCE_MS = ${PAUSE_SILENCE_MS};
+    const VOLUME_THRESHOLD = ${VOLUME_THRESHOLD};
+
+    const startBtn = document.getElementById('startBtn');
+    const stopBtn = document.getElementById('stopBtn');
+    const copyBtn = document.getElementById('copyBtn');
+    const clearBtn = document.getElementById('clearBtn');
+    const captionsEl = document.getElementById('captions');
+    const statusEl = document.getElementById('status');
+    const dotEl = document.getElementById('dot');
+    const errorBanner = document.getElementById('errorBanner');
+
+    let stream = null;
+    let audioCtx = null;
+    let analyser = null;
+    let running = false;
+    let maxTimer = null;
+    let vadTimer = null;
+    let activeRecorder = null;
+    const lines = [];
+
+    function setStatus(text, state) {
+      statusEl.textContent = text;
+      dotEl.className = 'dot' + (state ? ' ' + state : '');
+    }
+
+    function showError(msg) {
+      if (!msg) {
+        errorBanner.style.display = 'none';
+        errorBanner.textContent = '';
+        return;
+      }
+      errorBanner.style.display = 'block';
+      errorBanner.textContent = msg;
+    }
+
+    function pickMimeType() {
+      const candidates = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4'];
+      for (const type of candidates) {
+        if (window.MediaRecorder && MediaRecorder.isTypeSupported(type)) return type;
+      }
+      return '';
+    }
+
+    function getVolume() {
+      if (!analyser) return 0;
+      const data = new Uint8Array(analyser.fftSize);
+      analyser.getByteTimeDomainData(data);
+      let sum = 0;
+      for (let i = 0; i < data.length; i++) {
+        const v = (data[i] - 128) / 128;
+        sum += v * v;
+      }
+      return Math.sqrt(sum / data.length);
+    }
+
+    function appendCaption(tedim, english, isoTime) {
+      if (!tedim && !english) return;
+      const empty = captionsEl.querySelector('.empty');
+      if (empty) empty.remove();
+
+      const timeLabel = new Date(isoTime || Date.now()).toLocaleTimeString([], {
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit'
+      });
+
+      const logLine = tedim
+        ? '[' + timeLabel + '] ' + tedim + ' -> ' + english
+        : '[' + timeLabel + '] ' + english;
+      lines.push(logLine);
+
+      const card = document.createElement('article');
+      card.className = 'caption-card';
+
+      const meta = document.createElement('div');
+      meta.className = 'meta';
+      meta.textContent = timeLabel;
+      card.appendChild(meta);
+
+      if (tedim) {
+        const tedimEl = document.createElement('div');
+        tedimEl.className = 'tedim-text';
+        tedimEl.textContent = tedim;
+        card.appendChild(tedimEl);
+      }
+
+      if (english) {
+        const engEl = document.createElement('div');
+        engEl.className = 'english-text';
+        engEl.textContent = english;
+        card.appendChild(engEl);
+      }
+
+      captionsEl.appendChild(card);
+      captionsEl.scrollTop = captionsEl.scrollHeight;
+    }
+
+    async function sendClip(blob) {
+      if (!blob || blob.size === 0) return;
+      setStatus('Translating phrase…', 'busy');
+      const form = new FormData();
+      const ext = blob.type.includes('mp4') ? 'm4a' : 'webm';
+      form.append('audio', blob, 'clip.' + ext);
+
+      const res = await fetch('/api/translate', { method: 'POST', body: form });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || ('Request failed (' + res.status + ')'));
+      }
+      if (data.tedim || data.english) {
+        appendCaption(data.tedim, data.english, data.timestamp);
+      }
+    }
+
+    function recordSegment() {
+      if (!running || !stream) return;
+      const mimeType = pickMimeType();
+      const chunks = [];
+      const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+      activeRecorder = recorder;
+
+      let heardSpeech = false;
+      let lastSpeechTime = Date.now();
+      const segmentStart = Date.now();
+
+      recorder.ondataavailable = (e) => {
+        if (e.data && e.data.size > 0) chunks.push(e.data);
+      };
+
+      recorder.onstop = async () => {
+        clearInterval(vadTimer);
+        clearTimeout(maxTimer);
+        activeRecorder = null;
+
+        if (heardSpeech) {
+          const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
+          try {
+            await sendClip(blob);
+            showError('');
+            if (running) setStatus('Listening for speech…', 'live');
+          } catch (err) {
+            showError(err.message);
+            if (running) setStatus('Retrying after error…', 'err');
+          }
+        } else if (running) {
+          setStatus('Listening (quiet room)…', 'live');
+        }
+
+        if (running) setTimeout(recordSegment, 40);
+      };
+
+      recorder.start();
+
+      vadTimer = setInterval(() => {
+        if (!running || recorder.state !== 'recording') return;
+        const vol = getVolume();
+        const now = Date.now();
+
+        if (vol >= VOLUME_THRESHOLD) {
+          if (!heardSpeech) {
+            heardSpeech = true;
+            setStatus('Hearing speech…', 'live');
+          }
+          lastSpeechTime = now;
+        } else if (heardSpeech && (now - lastSpeechTime >= PAUSE_SILENCE_MS)) {
+          recorder.stop();
+        } else if (!heardSpeech && (now - segmentStart >= 6000)) {
+          recorder.stop();
+        }
+      }, 75);
+
+      maxTimer = setTimeout(() => {
+        if (recorder.state === 'recording') recorder.stop();
+      }, MAX_CLIP_MS);
+    }
+
+    startBtn.addEventListener('click', async () => {
+      showError('');
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        const source = audioCtx.createMediaStreamSource(stream);
+        analyser = audioCtx.createAnalyser();
+        analyser.fftSize = 512;
+        source.connect(analyser);
+
+        running = true;
+        startBtn.disabled = true;
+        stopBtn.disabled = false;
+        setStatus('Listening for speech…', 'live');
+        recordSegment();
+      } catch (err) {
+        showError('Microphone access failed: ' + (err.message || err));
+        setStatus('Mic blocked', 'err');
+      }
+    });
+
+    stopBtn.addEventListener('click', () => {
+      running = false;
+      clearInterval(vadTimer);
+      clearTimeout(maxTimer);
+      if (activeRecorder && activeRecorder.state === 'recording') {
+        activeRecorder.stop();
+      }
+      if (audioCtx) {
+        audioCtx.close().catch(() => {});
+        audioCtx = null;
+        analyser = null;
+      }
+      if (stream) {
+        stream.getTracks().forEach((t) => t.stop());
+        stream = null;
+      }
+      startBtn.disabled = false;
+      stopBtn.disabled = true;
+      setStatus('Stopped', '');
+    });
+
+    copyBtn.addEventListener('click', async () => {
+      if (!lines.length) return;
+      try {
+        await navigator.clipboard.writeText(lines.join('\\n'));
+        const prev = copyBtn.textContent;
+        copyBtn.textContent = 'Copied!';
+        setTimeout(() => { copyBtn.textContent = prev; }, 1500);
+      } catch {
+        showError('Could not copy automatically on this browser.');
+      }
+    });
+
+    clearBtn.addEventListener('click', () => {
+      lines.length = 0;
+      captionsEl.innerHTML = '<div class="empty">Transcript cleared. Tap <strong>Start</strong> to resume.</div>';
+    });
+  </script>
+</body>
+</html>`);
+});
+
+app.listen(PORT, () => {
+  console.log('Zomi Talk running on port ' + PORT + ' with model ' + MODEL);
+});
