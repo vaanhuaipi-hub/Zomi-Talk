@@ -359,6 +359,8 @@ app.get('/', (_req, res) => {
         <button id="stopBtn" type="button" disabled>Stop</button>
         <button id="copyBtn" type="button">Copy Transcript</button>
         <button id="clearBtn" type="button">Clear</button>
+        <button id="uploadBtn" type="button">Upload Recording</button>
+        <input id="fileInput" type="file" accept="audio/*,video/*" hidden />
       </div>
     </header>
 
@@ -440,7 +442,7 @@ app.get('/', (_req, res) => {
 
     function startFullRecording() {
       const type = pickMimeType();
-      const options = { audioBitsPerSecond: 32000 };
+      const options = { audioBitsPerSecond: 64000 };
       if (type) options.mimeType = type;
       const chunks = [];
       fullRecorder = new MediaRecorder(stream, options);
@@ -455,6 +457,22 @@ app.get('/', (_req, res) => {
     }
 
     retryBtn.addEventListener('click', translateFull);
+    const fileInput = document.getElementById('fileInput');
+    document.getElementById('uploadBtn').addEventListener('click', () => {
+      if (running || startBtn.disabled) return showError('Stop recording or wait for the current translation first.');
+      fileInput.click();
+    });
+    fileInput.addEventListener('change', () => {
+      const file = fileInput.files[0];
+      if (!file) return;
+      showError('');
+      fullBlob = file;
+      finalMarkdown = '';
+      saveLink.href = URL.createObjectURL(file);
+      saveLink.download = file.name;
+      fileInput.value = '';
+      translateFull();
+    });
     document.getElementById('copyFinalBtn').addEventListener('click', () => {
       navigator.clipboard.writeText(finalMarkdown).catch(() => showError('Could not copy.'));
     });
