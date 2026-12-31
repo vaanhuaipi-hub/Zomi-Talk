@@ -8,11 +8,11 @@ const PORT = process.env.PORT || 3000;
 const MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
 const MAX_CLIP_MS = 10000;      // Max clip length if someone talks nonstop (10s)
 const PAUSE_SILENCE_MS = 1200; // Send clip after 1.2s of silence once speech starts
-const VOLUME_THRESHOLD = 0.025; // Mic sensitivity (lower = more sensitive)
+const VOLUME_THRESHOLD = 0.01;  // Mic sensitivity (lower = more sensitive)
 
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 15 * 1024 * 1024 }
+  limits: { fileSize: 14 * 1024 * 1024 }
 });
 
 const ai = new GoogleGenAI({
@@ -88,6 +88,39 @@ app.post('/api/translate', upload.single('audio'), async (req, res) => {
         : err?.message || 'Translation failed.';
     res.status(status >= 400 && status < 600 ? status : 500).json({ error: message });
   }
+});
+
+// Full-recording translation
+const FINAL_MODELS = [process.env.FINAL_MODEL || 'gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.5-flash-lite'];
+const FINAL_PROMPT = [
+  'Transcribe and translate the attached Tedim (Zomi) audio/video into English. Please follow these exact rules:',
+  '1. Side-by-Side Table & Scene Grouping: Group the transcript into logical conversational scenes with small, bold section headers (e.g., 1. Topic Summary (00:00 – 00:30)) and a brief one-line italic context note underneath. Display each scene in a two-column table: Tedim (Zomi) Transcription on the left and English Translation on the right.',
+  '2. Stacked Speaker Labels & Text Styling: Inside each table cell, place the timestamp, speaker number, and a 1–2 word vocal description (e.g., [00:00] Speaker 1 (Deep male)) in a smaller font on the top line, directly above what they are saying. Format the Tedim transcription in italics and the English translation in bold.',
+  '3. Background & Kids\' Chatter: Separate background conversations using [Background: ...] brackets, and place children\'s background play/chatter in its own blockquote row (>) at the bottom of the relevant scene.',
+  '4. Preserve Specific Words: Keep any borrowed English words (such as "highway," "ID," "address," "okay," "Facebook," "live," "etc.") verbatim as spoken, and keep all Zomi/Tedim personal names, nicknames, and titles (such as Pa Lian, Nu Lian, Siama, Siapa, Kau Khai) intact without translating them.',
+  '5. Translation Style: Balance natural English flow with literal accuracy, capturing the speaker\'s conversational tone, expressions, rhetorical questions, and reactions (such as [Laughter]).',
+  '',
+  'Formatting: reply in Markdown only. In each table cell, write the label line as <small>...</small><br> before the speech. If there is no clear speech, say so and do not invent any.'
+].join('\n');
+
+app.post('/api/final', upload.single('audio'), async (req, res) => {
+  if (!req.file) return res.status(400).json({ error: 'No recording received.' });
+  const contents = [
+    { inlineData: { mimeType: req.file.mimetype || 'audio/webm', data: req.file.buffer.toString('base64') } },
+    { text: FINAL_PROMPT }
+  ];
+  let lastError;
+  for (const model of FINAL_MODELS) {
+    try {
+      const response = await ai.models.generateContent({ model, contents });
+      if (response.text) return res.json({ text: response.text, model });
+      lastError = new Error('The model returned no text.');
+    } catch (err) {
+      console.error('Final translation error (' + model + '):', err);
+      lastError = err;
+    }
+  }
+  res.status(502).json({ error: lastError?.message || 'Translation failed.' });
 });
 
 app.get('/', (_req, res) => {
@@ -299,7 +332,14 @@ app.get('/', (_req, res) => {
       padding: 10px 14px;
       font-size: 0.92rem;
     }
+    #final { display: none; background: #0c0c10; border: 2px solid var(--blue); border-radius: 16px; padding: 12px; overflow-x: auto; }
+    #final table { border-collapse: collapse; width: 100%; }
+    #final th, #final td { border: 1px solid #333; padding: 8px; vertical-align: top; width: 50%; }
+    #final small { color: var(--muted); }
+    #finalActions a { color: #93c5fd; margin-right: 12px; }
   </style>
+  <script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/dompurify@3.1.6/dist/purify.min.js"></script>
 </head>
 <body>
   <div class="app">
@@ -323,6 +363,15 @@ app.get('/', (_req, res) => {
     </header>
 
     <div id="errorBanner" class="error-banner"></div>
+
+    <section id="final">
+      <div id="finalActions">
+        <a id="saveLink">Save Recording</a>
+        <button id="retryBtn" type="button">Translate again</button>
+        <button id="copyFinalBtn" type="button">Copy Result</button>
+      </div>
+      <div id="finalText"></div>
+    </section>
 
     <main class="transcript-frame">
       <div id="captions" class="transcript-inner">
@@ -355,6 +404,60 @@ app.get('/', (_req, res) => {
     let vadTimer = null;
     let activeRecorder = null;
     const lines = [];
+
+    let fullRecorder = null;
+    let fullBlob = null;
+    let finalMarkdown = '';
+    let clipQueue = Promise.resolve();
+    const finalEl = document.getElementById('final');
+    const finalText = document.getElementById('finalText');
+    const saveLink = document.getElementById('saveLink');
+    const retryBtn = document.getElementById('retryBtn');
+
+    async function translateFull() {
+      if (!fullBlob || !fullBlob.size) return;
+      finalEl.style.display = 'block';
+      retryBtn.disabled = startBtn.disabled = true;
+      finalText.textContent = 'Translating the whole recording. Keep this page open…';
+      try {
+        if (fullBlob.size > 14 * 1024 * 1024) throw new Error('Recording is too long to send. Save it, and record shorter parts.');
+        const ext = fullBlob.type.includes('mp4') ? 'm4a' : 'webm';
+        const form = new FormData();
+        form.append('audio', fullBlob, 'full.' + ext);
+        const res = await fetch('/api/final', { method: 'POST', body: form });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || ('Request failed (' + res.status + ')'));
+        finalMarkdown = data.text;
+        finalText.innerHTML = DOMPurify.sanitize(marked.parse(data.text));
+        const note = document.createElement('small');
+        note.textContent = 'Translated by ' + data.model;
+        finalText.appendChild(note);
+      } catch (err) {
+        finalText.textContent = err.message;
+      }
+      retryBtn.disabled = startBtn.disabled = false;
+    }
+
+    function startFullRecording() {
+      const type = pickMimeType();
+      const options = { audioBitsPerSecond: 32000 };
+      if (type) options.mimeType = type;
+      const chunks = [];
+      fullRecorder = new MediaRecorder(stream, options);
+      fullRecorder.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
+      fullRecorder.onstop = () => {
+        fullBlob = new Blob(chunks, { type: fullRecorder.mimeType || 'audio/webm' });
+        saveLink.href = URL.createObjectURL(fullBlob);
+        saveLink.download = 'recording.' + (fullBlob.type.includes('mp4') ? 'm4a' : 'webm');
+        translateFull();
+      };
+      fullRecorder.start(1000);
+    }
+
+    retryBtn.addEventListener('click', translateFull);
+    document.getElementById('copyFinalBtn').addEventListener('click', () => {
+      navigator.clipboard.writeText(finalMarkdown).catch(() => showError('Could not copy.'));
+    });
 
     function setStatus(text, state) {
       statusEl.textContent = text;
@@ -470,21 +573,21 @@ app.get('/', (_req, res) => {
         clearTimeout(maxTimer);
         activeRecorder = null;
 
-        if (heardSpeech) {
-          const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
-          try {
-            await sendClip(blob);
-            showError('');
-            if (running) setStatus('Listening for speech…', 'live');
-          } catch (err) {
-            showError(err.message);
-            if (running) setStatus('Retrying after error…', 'err');
-          }
-        } else if (running) {
-          setStatus('Listening (quiet room)…', 'live');
-        }
+        const spoke = heardSpeech;
+        if (running) recordSegment();
 
-        if (running) setTimeout(recordSegment, 40);
+        if (spoke) {
+          const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
+          clipQueue = clipQueue.then(async () => {
+            try {
+              await sendClip(blob);
+              showError('');
+              if (running) setStatus('Listening for speech…', 'live');
+            } catch (err) {
+              showError(err.message);
+            }
+          });
+        }
       };
 
       recorder.start();
@@ -515,7 +618,7 @@ app.get('/', (_req, res) => {
     startBtn.addEventListener('click', async () => {
       showError('');
       try {
-        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: true } });
         audioCtx = new (window.AudioContext || window.webkitAudioContext)();
         const source = audioCtx.createMediaStreamSource(stream);
         analyser = audioCtx.createAnalyser();
@@ -523,6 +626,9 @@ app.get('/', (_req, res) => {
         source.connect(analyser);
 
         running = true;
+        finalEl.style.display = 'none';
+        finalMarkdown = '';
+        startFullRecording();
         startBtn.disabled = true;
         stopBtn.disabled = false;
         setStatus('Listening for speech…', 'live');
@@ -535,6 +641,7 @@ app.get('/', (_req, res) => {
 
     stopBtn.addEventListener('click', () => {
       running = false;
+      if (fullRecorder && fullRecorder.state === 'recording') fullRecorder.stop();
       clearInterval(vadTimer);
       clearTimeout(maxTimer);
       if (activeRecorder && activeRecorder.state === 'recording') {
